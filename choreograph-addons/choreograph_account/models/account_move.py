@@ -571,7 +571,8 @@ class AccountMove(models.Model):
     #   - customer EndpointID depends on the PF code (#BAR# note):
     #     B2BINT / B2C -> invoicing contact email (schemeID EM)
     #     otherwise (B2B) -> electronic address (schemeID 0225)
-    #   - ClassifiedTaxCategory added on each invoice line
+    #   - ClassifiedTaxCategory from all the invoice line taxes (UBL GBP:
+    #     line taxes of UNECE type VAT)
     # ------------------------------------------------------------------
 
     def _ubl_is_norm_fr(self):
@@ -661,20 +662,20 @@ class AccountMove(models.Model):
             monetary_total.append(charge_total_node)
 
     def _ubl_add_invoice_line(self, parent_node, iline, line_number, ns, version="2.1"):
-        if not self._ubl_is_norm_fr():
-            return super()._ubl_add_invoice_line(
-                parent_node, iline, line_number, ns, version=version
-            )
-
-        # Line taxes are added below from iline.tax_ids (instead of the
-        # product taxes filtered on UNECE type VAT)
+        # Line taxes are added below from iline.tax_ids (UBL EUR and UBL GBP),
+        # instead of the default taxes of the product (OCA behaviour)
         super(AccountMove, self.with_context(ubl_add_item__skip_taxes=True))._ubl_add_invoice_line(
             parent_node, iline, line_number, ns, version=version
         )
 
+        taxes = iline.tax_ids
+        if not self._ubl_is_norm_fr():
+            # UBL GBP: same taxes as the VAT breakdown (TaxTotal), i.e. UNECE type VAT only
+            taxes = taxes.filtered(lambda t: t.unece_type_id.code == 'VAT')
+
         cac = ns['cac']
         item_node = parent_node[-1].find(cac + 'Item')
-        if item_node is None or not iline.tax_ids:
+        if item_node is None or not taxes:
             return
 
         # ClassifiedTaxCategory must be placed before these Item children
@@ -690,7 +691,7 @@ class AccountMove(models.Model):
         following_nodes = [c for c in item_node if c.tag in following_tags]
         for node in following_nodes:
             item_node.remove(node)
-        for tax in iline.tax_ids:
+        for tax in taxes:
             self._ubl_add_tax_category(
                 tax, item_node, ns, node_name='ClassifiedTaxCategory', version=version
             )
