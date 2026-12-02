@@ -20,6 +20,11 @@ VATEX_BY_CATEGORY = {
     'AE': 'VATEX-EU-AE', # Reverse charge
     'O': 'VATEX-EU-O',   # Not subject to VAT
 }
+# EU member states (the Odoo 'Europe' country group still contains GB)
+EU_COUNTRY_CODES = {
+    'AT', 'BE', 'BG', 'CY', 'CZ', 'DE', 'DK', 'EE', 'ES', 'FI', 'FR', 'GR', 'HR', 'HU',
+    'IE', 'IT', 'LT', 'LU', 'LV', 'MT', 'NL', 'PL', 'PT', 'RO', 'SE', 'SI', 'SK',
+}
 
 class AccountMove(models.Model):
     _inherit = "account.move"
@@ -304,8 +309,34 @@ class AccountMove(models.Model):
                     company_id_node.text = siren
                     party_legal_entity.insert(insert_index, company_id_node)
 
+        self._ubl_set_tax_company_scheme(
+            party_node, ns, self._ubl_get_customer_tax_scheme_id(partner.commercial_partner_id)
+        )
         return customer_party_root
-    
+
+    def _ubl_get_customer_tax_scheme_id(self, commercial_partner):
+        """Qualifier (ISO 6523) of the customer identifier, from its PF code:
+        B2B -> 0002, B2BINT in the EU -> 0223, B2BINT outside the EU -> 0227.
+        """
+        code_pf = (commercial_partner.pf_code_identification or '').strip().upper()
+        if code_pf == 'B2B':
+            return '0002'
+        if code_pf == 'B2BINT':
+            country_code = (commercial_partner.country_id.code or (commercial_partner.vat or '')[:2]).upper()
+            if country_code == 'EL':  # Greek VAT prefix
+                country_code = 'GR'
+            return '0223' if country_code in EU_COUNTRY_CODES else '0227'
+        return False
+
+    def _ubl_set_tax_company_scheme(self, party_node, ns, scheme_id):
+        """Add the schemeID on PartyTaxScheme/CompanyID (block only present
+        when the partner has a VAT number)."""
+        if not scheme_id:
+            return
+        company_id_node = party_node.find(ns['cac'] + 'PartyTaxScheme/' + ns['cbc'] + 'CompanyID')
+        if company_id_node is not None:
+            company_id_node.set('schemeID', scheme_id)
+
     def _ubl_add_supplier_party(
         self, partner, company, node_name, parent_node, ns, version='2.1'
     ):
@@ -358,6 +389,8 @@ class AccountMove(models.Model):
                     company_id_node.text = siren
                     party_legal_entity.insert(insert_index, company_id_node)
 
+        # Seller (French company): always 0002
+        self._ubl_set_tax_company_scheme(party_node, ns, '0002')
         return supplier_party_root
     
     def _ubl_add_tax_category(
