@@ -1,6 +1,4 @@
 # -*- coding: utf-8 -*-
-import json
-import re
 
 from odoo import _, api, fields, models
 from odoo.exceptions import ValidationError
@@ -144,7 +142,8 @@ class AuditlogReport(models.TransientModel):
         logs_lines = self.get_log_lines(role_model, ['user_roles'])
         for line in logs_lines:
             record = line.get_record()
-            data['logs'].append(self.prepare_log_line_data(line, record.display_name, True))
+            display_name = record.display_name if record.exists() else _(('User deleted (id: %s)') % line.log_id.res_id)
+            data['logs'].append(self.prepare_log_line_data(line, display_name, True))
         return data
 
     def _data_partner_rib(self):
@@ -153,10 +152,11 @@ class AuditlogReport(models.TransientModel):
         }
         # this should be res.partner
         role_model = self.ir_action_report_id.auditlog_model_id
-        logs_lines = self.get_log_lines(role_model, ['siret', 'banks'], 'write', True, False)
+        logs_lines = self.get_log_lines(role_model, ['siret', 'banks'], 'write', 'supplier_rank', False)
         for line in logs_lines:
             record = line.get_record()
-            data['logs'].append(self.prepare_log_line_data(line, record.display_name))
+            display_name = record.display_name if record.exists() else _(('User deleted (id: %s)') % line.log_id.res_id)
+            data['logs'].append(self.prepare_log_line_data(line, display_name))
         return data
     
     def _data_supplier_extract(self):
@@ -180,10 +180,12 @@ class AuditlogReport(models.TransientModel):
         
         for line in create_log_lines:
             record = line.get_record()
-            data['create_logs'].append(self.prepare_log_line_data(line, record.display_name))
+            display_name = record.display_name if record.exists() else _(('User deleted (id: %s)') % line.log_id.res_id)
+            data['create_logs'].append(self.prepare_log_line_data(line, display_name))
         for line in write_log_lines:
             record = line.get_record()
-            data['write_logs'].append(self.prepare_log_line_data(line, record.display_name))
+            display_name = record.display_name if record.exists() else _(('User deleted (id: %s)') % line.log_id.res_id)
+            data['write_logs'].append(self.prepare_log_line_data(line, display_name))
         for line in unlink_log_lines:
             record = line.get_record()
             data['unlink_logs'].append(self.prepare_log_line_data(line, record.display_name))
@@ -372,8 +374,8 @@ class AuditlogReport(models.TransientModel):
         po_ids = self.env['purchase.order'].search([
             ('state', 'in', ['purchase', 'done']),
             ('is_retribution_order', '=', True),
-            ('create_date', '>=', self.start_date),
-            ('create_date', '<=', end_date)
+            ('date_approve', '>=', self.start_date),
+            ('date_approve', '<=', end_date)
         ])
         data = {
             'orders': []
@@ -395,7 +397,7 @@ class AuditlogReport(models.TransientModel):
                 'provider': po.partner_id.display_name,
                 'po_number': po.name,
                 'provider_ref': po.partner_ref or '',
-                'date_order': po.date_order or '',
+                'date_order': po.date_approve or '',
                 'date_planned': po.date_planned or '',
                 'subtotal': formatLang(self.env, po.amount_untaxed),
                 'creator': po.create_uid.name,
@@ -462,8 +464,6 @@ class AuditlogReport(models.TransientModel):
         
         for order_id in order_ids:
             purchase_order_ids = order_id._get_purchase_orders()
-            total_eur += sum(order_ids.filtered(lambda m: m.currency_id == eur).mapped('amount_untaxed'))
-            total_gbp += sum(order_ids.filtered(lambda m: m.currency_id == gbp).mapped('amount_untaxed'))
             po_list = purchase_order_ids.mapped(lambda po: {
                 'purchase': {
                     'po_number': po.name,
@@ -488,8 +488,6 @@ class AuditlogReport(models.TransientModel):
                     'net_marging': formatLang(self.env, order_id.amount_untaxed - invoice.amount_untaxed)
                 }),
             })
-            datas['total_eur'] = formatLang(self.env, total_eur, currency_obj=eur) if total_eur > 0 else '0,00 €'
-            datas['total_gbp'] = formatLang(self.env, total_gbp, currency_obj=gbp) if total_gbp > 0 else '£ 0,00'
             datas['orders'].append({
                 'name': order_id.name,
                 'client': order_id.partner_id.display_name,
@@ -498,4 +496,9 @@ class AuditlogReport(models.TransientModel):
                 'purchase_data': po_list
 
             })
+            total_eur += sum(purchase_order_ids.filtered(lambda m: m.currency_id == eur).mapped('amount_untaxed'))
+            total_gbp += sum(purchase_order_ids.filtered(lambda m: m.currency_id == gbp).mapped('amount_untaxed'))
+        datas['total_eur'] = formatLang(self.env, total_eur, currency_obj=eur) if total_eur > 0 else '0,00 €'
+        datas['total_gbp'] = formatLang(self.env, total_gbp, currency_obj=gbp) if total_gbp > 0 else '£ 0,00'
+
         return datas
