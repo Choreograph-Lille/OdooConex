@@ -287,55 +287,46 @@ class AccountMove(models.Model):
                 endpoint_node.text = email
                 party_node.insert(0, endpoint_node)
         
-        siren = partner.commercial_partner_id.siren or partner.siren
-        if siren:
-            party_legal_entity = party_node.find(cac + 'PartyLegalEntity')
-            if party_legal_entity is not None:
-                company_id_node = party_legal_entity.find(cbc + 'CompanyID')
-                if company_id_node is not None:
-                    company_id_node.set('schemeID', '0002')
-                    company_id_node.text = siren
+        scheme_id, legal_id = self._ubl_get_customer_legal_id(partner)
+        party_legal_entity = party_node.find(cac + 'PartyLegalEntity')
+        if legal_id and party_legal_entity is not None:
+            company_id_node = party_legal_entity.find(cbc + 'CompanyID')
+            if company_id_node is None:
+                company_id_node = etree.Element(cbc + 'CompanyID')
+                registration_name_node = party_legal_entity.find(cbc + 'RegistrationName')
+                if registration_name_node is not None:
+                    registration_name_node.addnext(company_id_node)
                 else:
-                    children = list(party_legal_entity)
-                    registration_name_tag = cbc + 'RegistrationName'
-                    insert_index = 0
-                    for i, child in enumerate(children):
-                        if child.tag == registration_name_tag:
-                            insert_index = i + 1
-                            break
+                    party_legal_entity.insert(0, company_id_node)
+            company_id_node.set('schemeID', scheme_id)
+            company_id_node.text = legal_id
 
-                    company_id_node = etree.Element(cbc + 'CompanyID')
-                    company_id_node.set('schemeID', '0002')
-                    company_id_node.text = siren
-                    party_legal_entity.insert(insert_index, company_id_node)
-
-        self._ubl_set_tax_company_scheme(
-            party_node, ns, self._ubl_get_customer_tax_scheme_id(partner.commercial_partner_id)
-        )
         return customer_party_root
 
-    def _ubl_get_customer_tax_scheme_id(self, commercial_partner):
-        """Qualifier (ISO 6523) of the customer identifier, from its PF code:
-        B2B -> 0002, B2BINT in the EU -> 0223, B2BINT outside the EU -> 0227.
+    def _ubl_get_customer_legal_id(self, partner):
+        """Buyer identifier (BT-47, PartyLegalEntity/CompanyID) and its
+        qualifier, from the PF code (rule BR-FR-MAP-16):
+            B2BINT in the EU -> 0223 + intra-community VAT number
+            B2BINT outside the EU -> 0227 + country code + first 16
+                characters of the company name in uppercase
+            other customers -> 0002 + SIREN
+        The VAT number stays in PartyTaxScheme, without schemeID.
+        Return (scheme_id, identifier), identifier is False when unknown.
         """
+        commercial_partner = partner.commercial_partner_id
         code_pf = (commercial_partner.pf_code_identification or '').strip().upper()
-        if code_pf == 'B2B':
-            return '0002'
         if code_pf == 'B2BINT':
-            country_code = (commercial_partner.country_id.code or (commercial_partner.vat or '')[:2]).upper()
+            vat = (commercial_partner.vat or '').replace(' ', '').upper()
+            country_code = (commercial_partner.country_id.code or vat[:2]).upper()
             if country_code == 'EL':  # Greek VAT prefix
                 country_code = 'GR'
-            return '0223' if country_code in EU_COUNTRY_CODES else '0227'
-        return False
-
-    def _ubl_set_tax_company_scheme(self, party_node, ns, scheme_id):
-        """Add the schemeID on PartyTaxScheme/CompanyID (block only present
-        when the partner has a VAT number)."""
-        if not scheme_id:
-            return
-        company_id_node = party_node.find(ns['cac'] + 'PartyTaxScheme/' + ns['cbc'] + 'CompanyID')
-        if company_id_node is not None:
-            company_id_node.set('schemeID', scheme_id)
+            if country_code in EU_COUNTRY_CODES:
+                return '0223', vat or False
+            name = (commercial_partner.name or '').strip().upper()
+            if country_code and name:
+                return '0227', country_code + name[:16]
+            return '0227', False
+        return '0002', commercial_partner.siren or partner.siren
 
     def _ubl_add_supplier_party(
         self, partner, company, node_name, parent_node, ns, version='2.1'
@@ -389,8 +380,6 @@ class AccountMove(models.Model):
                     company_id_node.text = siren
                     party_legal_entity.insert(insert_index, company_id_node)
 
-        # Seller (French company): always 0002
-        self._ubl_set_tax_company_scheme(party_node, ns, '0002')
         return supplier_party_root
     
     def _ubl_add_tax_category(
@@ -411,10 +400,9 @@ class AccountMove(models.Model):
         if tax_id_node is not None and tax_id_node.text == 'AC':
             tax_id_node.text = 'S'
         
-        # The exemption reason is only declared in the VAT breakdown (TaxTotal),
-        # not on the invoice lines (ClassifiedTaxCategory)
-        if node_name != 'TaxCategory':
-            return
+        # The exemption reason is declared in the VAT breakdown (TaxTotal) and
+        # on the invoice lines (ClassifiedTaxCategory): rule BR-FREXT-G-08rev
+        # sums the lines with the same category AND the same exemption code
         vatex = self._ubl_get_vatex(tax_id_node.text if tax_id_node is not None else None)
         if vatex:
             sequence = [
@@ -498,7 +486,47 @@ class AccountMove(models.Model):
         if self.move_type == 'out_refund':
             self._ubl_add_billing_reference(xml_root, version=version)
 
+        self._ubl_remove_unexpected_nodes(xml_root)
         return xml_root
+
+    def _ubl_remove_unexpected_nodes(self, xml_root):
+        """Remove the elements and attributes not expected by EN16931 / CIUS FR
+        (UBL-CR and UBL-DT warnings of the ICD validation), mostly generated by
+        the OCA base_ubl and base_ubl_payment modules. UBL EUR and UBL GBP."""
+        namespaces = {
+            'cac': xml_root.nsmap.get('cac', 'urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2'),
+            'cbc': xml_root.nsmap.get('cbc', 'urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2'),
+        }
+        node_xpaths = [
+            '//cac:Language',                                        # UBL-CR-146/209/393
+            '//cac:Country/cbc:Name',                                # UBL-CR-166/229/378
+            '//cac:PartyTaxScheme/cbc:RegistrationName',             # UBL-CR-169/232
+            '//cac:PartyLegalEntity/cac:RegistrationAddress',        # UBL-CR-185/249
+            '/*/cac:AccountingCustomerParty/cbc:SupplierAssignedAccountID',  # UBL-CR-202
+            '/*/cac:AccountingCustomerParty/cac:AccountingContact',  # removed by ICD (v2 files)
+            '//cac:DeliveryParty/*[not(self::cac:PartyName)]',       # UBL-CR-388/394/396/397/398
+            '//cac:PaymentMeans/cbc:PaymentDueDate',                 # UBL-CR-412
+            '//cac:PaymentMeans/cbc:PaymentChannelCode',             # UBL-CR-413
+            '//cac:PayeeFinancialAccount/cac:FinancialInstitutionBranch',  # UBL-CR-664
+            '//cac:TaxSubtotal/cbc:Percent',                         # UBL-CR-499
+            '//cac:TaxCategory/cbc:Name',                            # UBL-CR-504
+            '//cac:ClassifiedTaxCategory/cbc:Name',                  # UBL-CR-597
+        ]
+        for xpath in node_xpaths:
+            for node in xml_root.xpath(xpath, namespaces=namespaces):
+                node.getparent().remove(node)
+
+        attribute_xpaths = [
+            ('//cac:PaymentMeans/cbc:PaymentMeansCode', ('listID',)),            # UBL-CR-661
+            ('//cac:PayeeFinancialAccount/cbc:ID', ('schemeName',)),             # UBL-DT-08
+            ('//cac:PartyTaxScheme/cbc:CompanyID', ('schemeID',)),               # UBL-CR-652
+            ('//cac:TaxCategory/cbc:ID | //cac:ClassifiedTaxCategory/cbc:ID',
+             ('schemeID', 'schemeAgencyID')),                                    # UBL-CR-678/679, UBL-DT-27
+        ]
+        for xpath, attributes in attribute_xpaths:
+            for node in xml_root.xpath(xpath, namespaces=namespaces):
+                for attribute in attributes:
+                    node.attrib.pop(attribute, None)
 
     def _ubl_add_billing_reference(self, parent_node, version='2.1'):
         reversed_entry = self.reversed_entry_id
