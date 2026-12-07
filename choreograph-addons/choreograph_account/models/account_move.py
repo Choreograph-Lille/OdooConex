@@ -20,6 +20,10 @@ VATEX_BY_CATEGORY = {
     'AE': 'VATEX-EU-AE', # Reverse charge
     'O': 'VATEX-EU-O',   # Not subject to VAT
 }
+# VAT category (UNCL5305) -> exemption reason text (TaxExemptionReason)
+VATEX_REASON_BY_CATEGORY = {
+    'AE': 'Autoliquidation',
+}
 # EU member states (the Odoo 'Europe' country group still contains GB)
 EU_COUNTRY_CODES = {
     'AT', 'BE', 'BG', 'CY', 'CZ', 'DE', 'DK', 'EE', 'ES', 'FI', 'FR', 'GR', 'HR', 'HU',
@@ -229,22 +233,35 @@ class AccountMove(models.Model):
             self._ubl_fr_add_tax_total(xml_root, ns, version=version)
         else:
             super()._ubl_add_tax_total(xml_root, ns, version=version)
-        # GBP invoices only: TaxAmount (global and per VAT category) is expressed
-        # in EUR. Only the currencyID attribute is changed, TaxableAmount stays
-        # in the invoice currency.
         if self.currency_id != self.env.ref('base.GBP'):
             return
-        tax_currency = 'EUR'
-        for tax_total in xml_root.findall(ns["cac"] + "TaxTotal"):
-            # Global TaxAmount (child of TaxTotal)
-            tax_amount = tax_total.find(ns["cbc"] + "TaxAmount")
-            if tax_amount is not None:
-                tax_amount.set("currencyID", tax_currency)
-            # TaxAmount per VAT category (child of TaxSubtotal)
-            for subtotal in tax_total.findall(ns["cac"] + "TaxSubtotal"):
-                sub_tax_amount = subtotal.find(ns["cbc"] + "TaxAmount")
-                if sub_tax_amount is not None:
-                    sub_tax_amount.set("currencyID", tax_currency)
+        # GBP invoices only (TaxCurrencyCode = EUR): a second TaxTotal gives the
+        # total VAT amount in EUR (BT-111), without TaxSubtotal. The first
+        # TaxTotal stays in the invoice currency.
+        eur = self.env.ref('base.EUR')
+        tax_total_eur = etree.Element(ns["cac"] + "TaxTotal")
+        tax_amount_eur = etree.SubElement(
+            tax_total_eur, ns["cbc"] + "TaxAmount", currencyID=eur.name
+        )
+        tax_amount_eur.text = "%0.*f" % (eur.decimal_places, self._ubl_get_invoice_vat_amount_eur())
+        xml_root.findall(ns["cac"] + "TaxTotal")[-1].addnext(tax_total_eur)
+
+    def _ubl_get_invoice_vat_amount_eur(self):
+        """Total VAT amount (UNECE type VAT taxes) in EUR, from the accounting
+        entries (company currency, at the invoice rate)."""
+        eur = self.env.ref('base.EUR')
+        company_currency = self.company_id.currency_id
+        amount = 0.0
+        for tline in self.line_ids.filtered(
+            lambda l: l.tax_line_id.unece_type_id.code == 'VAT'
+        ):
+            sign = 1 if tline.is_refund else -1
+            amount += sign * tline.balance
+        if company_currency != eur:
+            amount = company_currency._convert(
+                amount, eur, self.company_id, self.invoice_date or fields.Date.context_today(self)
+            )
+        return eur.round(amount)
 
     def _ubl_add_customer_party(
         self, partner, company, node_name, parent_node, ns, version="2.1"
@@ -429,6 +446,13 @@ class AccountMove(models.Model):
             exemption_node = etree.Element(cbc + 'TaxExemptionReasonCode')
             exemption_node.text = vatex
             tax_category_node.insert(insert_at, exemption_node)
+
+            # Reverse charge (AE): exemption reason text, right after the code
+            reason = VATEX_REASON_BY_CATEGORY.get(tax_id_node.text)
+            if reason and tax_category_node.find(cbc + 'TaxExemptionReason') is None:
+                reason_node = etree.Element(cbc + 'TaxExemptionReason')
+                reason_node.text = reason
+                exemption_node.addnext(reason_node)
     
     def _ubl_get_vatex(self, categ_code):
         """Return the VATEX code of the given VAT category (EN16931).
@@ -565,7 +589,15 @@ class AccountMove(models.Model):
                 break
 
         parent_node.insert(insert_at, billing_ref)
-    
+
+    def _ubl_add_order_reference(self, parent_node, ns, version="2.1"):
+        # OrderReference/ID = sales order number (BC...), "NA" when there is
+        # none. No SalesOrderID.
+        self.ensure_one()
+        node = etree.SubElement(parent_node, ns["cac"] + "OrderReference")
+        node_id = etree.SubElement(node, ns["cbc"] + "ID")
+        node_id.text = self.invoice_origin or "NA"
+
     def _ubl_add_invoice_line_discount(
     self, xml_root, iline, base_price, base_qty, ns, version="2.1"
     ):
