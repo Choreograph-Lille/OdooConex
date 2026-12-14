@@ -20,6 +20,15 @@ VATEX_BY_CATEGORY = {
     'AE': 'VATEX-EU-AE', # Reverse charge
     'O': 'VATEX-EU-O',   # Not subject to VAT
 }
+# VAT category (UNCL5305) -> exemption reason text (TaxExemptionReason)
+VATEX_REASON_BY_CATEGORY = {
+    'AE': 'Autoliquidation',
+}
+# EU member states (the Odoo 'Europe' country group still contains GB)
+EU_COUNTRY_CODES = {
+    'AT', 'BE', 'BG', 'CY', 'CZ', 'DE', 'DK', 'EE', 'ES', 'FI', 'FR', 'GR', 'HR', 'HU',
+    'IE', 'IT', 'LT', 'LU', 'LV', 'MT', 'NL', 'PL', 'PT', 'RO', 'SE', 'SI', 'SK',
+}
 
 class AccountMove(models.Model):
     _inherit = "account.move"
@@ -224,22 +233,35 @@ class AccountMove(models.Model):
             self._ubl_fr_add_tax_total(xml_root, ns, version=version)
         else:
             super()._ubl_add_tax_total(xml_root, ns, version=version)
-        # GBP invoices only: TaxAmount (global and per VAT category) is expressed
-        # in EUR. Only the currencyID attribute is changed, TaxableAmount stays
-        # in the invoice currency.
         if self.currency_id != self.env.ref('base.GBP'):
             return
-        tax_currency = 'EUR'
-        for tax_total in xml_root.findall(ns["cac"] + "TaxTotal"):
-            # Global TaxAmount (child of TaxTotal)
-            tax_amount = tax_total.find(ns["cbc"] + "TaxAmount")
-            if tax_amount is not None:
-                tax_amount.set("currencyID", tax_currency)
-            # TaxAmount per VAT category (child of TaxSubtotal)
-            for subtotal in tax_total.findall(ns["cac"] + "TaxSubtotal"):
-                sub_tax_amount = subtotal.find(ns["cbc"] + "TaxAmount")
-                if sub_tax_amount is not None:
-                    sub_tax_amount.set("currencyID", tax_currency)
+        # GBP invoices only (TaxCurrencyCode = EUR): a second TaxTotal gives the
+        # total VAT amount in EUR (BT-111), without TaxSubtotal. The first
+        # TaxTotal stays in the invoice currency.
+        eur = self.env.ref('base.EUR')
+        tax_total_eur = etree.Element(ns["cac"] + "TaxTotal")
+        tax_amount_eur = etree.SubElement(
+            tax_total_eur, ns["cbc"] + "TaxAmount", currencyID=eur.name
+        )
+        tax_amount_eur.text = "%0.*f" % (eur.decimal_places, self._ubl_get_invoice_vat_amount_eur())
+        xml_root.findall(ns["cac"] + "TaxTotal")[-1].addnext(tax_total_eur)
+
+    def _ubl_get_invoice_vat_amount_eur(self):
+        """Total VAT amount (UNECE type VAT taxes) in EUR, from the accounting
+        entries (company currency, at the invoice rate)."""
+        eur = self.env.ref('base.EUR')
+        company_currency = self.company_id.currency_id
+        amount = 0.0
+        for tline in self.line_ids.filtered(
+            lambda l: l.tax_line_id.unece_type_id.code == 'VAT'
+        ):
+            sign = 1 if tline.is_refund else -1
+            amount += sign * tline.balance
+        if company_currency != eur:
+            amount = company_currency._convert(
+                amount, eur, self.company_id, self.invoice_date or fields.Date.context_today(self)
+            )
+        return eur.round(amount)
 
     def _ubl_add_customer_party(
         self, partner, company, node_name, parent_node, ns, version="2.1"
@@ -282,30 +304,47 @@ class AccountMove(models.Model):
                 endpoint_node.text = email
                 party_node.insert(0, endpoint_node)
         
-        siren = partner.commercial_partner_id.siren or partner.siren
-        if siren:
-            party_legal_entity = party_node.find(cac + 'PartyLegalEntity')
-            if party_legal_entity is not None:
-                company_id_node = party_legal_entity.find(cbc + 'CompanyID')
-                if company_id_node is not None:
-                    company_id_node.set('schemeID', '0002')
-                    company_id_node.text = siren
+        scheme_id, legal_id = self._ubl_get_customer_legal_id(partner)
+        party_legal_entity = party_node.find(cac + 'PartyLegalEntity')
+        if legal_id and party_legal_entity is not None:
+            company_id_node = party_legal_entity.find(cbc + 'CompanyID')
+            if company_id_node is None:
+                company_id_node = etree.Element(cbc + 'CompanyID')
+                registration_name_node = party_legal_entity.find(cbc + 'RegistrationName')
+                if registration_name_node is not None:
+                    registration_name_node.addnext(company_id_node)
                 else:
-                    children = list(party_legal_entity)
-                    registration_name_tag = cbc + 'RegistrationName'
-                    insert_index = 0
-                    for i, child in enumerate(children):
-                        if child.tag == registration_name_tag:
-                            insert_index = i + 1
-                            break
-
-                    company_id_node = etree.Element(cbc + 'CompanyID')
-                    company_id_node.set('schemeID', '0002')
-                    company_id_node.text = siren
-                    party_legal_entity.insert(insert_index, company_id_node)
+                    party_legal_entity.insert(0, company_id_node)
+            company_id_node.set('schemeID', scheme_id)
+            company_id_node.text = legal_id
 
         return customer_party_root
-    
+
+    def _ubl_get_customer_legal_id(self, partner):
+        """Buyer identifier (BT-47, PartyLegalEntity/CompanyID) and its
+        qualifier, from the PF code (rule BR-FR-MAP-16):
+            B2BINT in the EU -> 0223 + intra-community VAT number
+            B2BINT outside the EU -> 0227 + country code + first 16
+                characters of the company name in uppercase
+            other customers -> 0002 + SIREN
+        The VAT number stays in PartyTaxScheme, without schemeID.
+        Return (scheme_id, identifier), identifier is False when unknown.
+        """
+        commercial_partner = partner.commercial_partner_id
+        code_pf = (commercial_partner.pf_code_identification or '').strip().upper()
+        if code_pf == 'B2BINT':
+            vat = (commercial_partner.vat or '').replace(' ', '').upper()
+            country_code = (commercial_partner.country_id.code or vat[:2]).upper()
+            if country_code == 'EL':  # Greek VAT prefix
+                country_code = 'GR'
+            if country_code in EU_COUNTRY_CODES:
+                return '0223', vat or False
+            name = (commercial_partner.name or '').strip().upper()
+            if country_code and name:
+                return '0227', country_code + name[:16]
+            return '0227', False
+        return '0002', commercial_partner.siren or partner.siren
+
     def _ubl_add_supplier_party(
         self, partner, company, node_name, parent_node, ns, version='2.1'
     ):
@@ -378,10 +417,9 @@ class AccountMove(models.Model):
         if tax_id_node is not None and tax_id_node.text == 'AC':
             tax_id_node.text = 'S'
         
-        # The exemption reason is only declared in the VAT breakdown (TaxTotal),
-        # not on the invoice lines (ClassifiedTaxCategory)
-        if node_name != 'TaxCategory':
-            return
+        # The exemption reason is declared in the VAT breakdown (TaxTotal) and
+        # on the invoice lines (ClassifiedTaxCategory): rule BR-FREXT-G-08rev
+        # sums the lines with the same category AND the same exemption code
         vatex = self._ubl_get_vatex(tax_id_node.text if tax_id_node is not None else None)
         if vatex:
             sequence = [
@@ -408,6 +446,13 @@ class AccountMove(models.Model):
             exemption_node = etree.Element(cbc + 'TaxExemptionReasonCode')
             exemption_node.text = vatex
             tax_category_node.insert(insert_at, exemption_node)
+
+            # Reverse charge (AE): exemption reason text, right after the code
+            reason = VATEX_REASON_BY_CATEGORY.get(tax_id_node.text)
+            if reason and tax_category_node.find(cbc + 'TaxExemptionReason') is None:
+                reason_node = etree.Element(cbc + 'TaxExemptionReason')
+                reason_node.text = reason
+                exemption_node.addnext(reason_node)
     
     def _ubl_get_vatex(self, categ_code):
         """Return the VATEX code of the given VAT category (EN16931).
@@ -465,7 +510,47 @@ class AccountMove(models.Model):
         if self.move_type == 'out_refund':
             self._ubl_add_billing_reference(xml_root, version=version)
 
+        self._ubl_remove_unexpected_nodes(xml_root)
         return xml_root
+
+    def _ubl_remove_unexpected_nodes(self, xml_root):
+        """Remove the elements and attributes not expected by EN16931 / CIUS FR
+        (UBL-CR and UBL-DT warnings of the ICD validation), mostly generated by
+        the OCA base_ubl and base_ubl_payment modules. UBL EUR and UBL GBP."""
+        namespaces = {
+            'cac': xml_root.nsmap.get('cac', 'urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2'),
+            'cbc': xml_root.nsmap.get('cbc', 'urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2'),
+        }
+        node_xpaths = [
+            '//cac:Language',                                        # UBL-CR-146/209/393
+            '//cac:Country/cbc:Name',                                # UBL-CR-166/229/378
+            '//cac:PartyTaxScheme/cbc:RegistrationName',             # UBL-CR-169/232
+            '//cac:PartyLegalEntity/cac:RegistrationAddress',        # UBL-CR-185/249
+            '/*/cac:AccountingCustomerParty/cbc:SupplierAssignedAccountID',  # UBL-CR-202
+            '/*/cac:AccountingCustomerParty/cac:AccountingContact',  # removed by ICD (v2 files)
+            '//cac:DeliveryParty/*[not(self::cac:PartyName)]',       # UBL-CR-388/394/396/397/398
+            '//cac:PaymentMeans/cbc:PaymentDueDate',                 # UBL-CR-412
+            '//cac:PaymentMeans/cbc:PaymentChannelCode',             # UBL-CR-413
+            '//cac:PayeeFinancialAccount/cac:FinancialInstitutionBranch',  # UBL-CR-664
+            '//cac:TaxSubtotal/cbc:Percent',                         # UBL-CR-499
+            '//cac:TaxCategory/cbc:Name',                            # UBL-CR-504
+            '//cac:ClassifiedTaxCategory/cbc:Name',                  # UBL-CR-597
+        ]
+        for xpath in node_xpaths:
+            for node in xml_root.xpath(xpath, namespaces=namespaces):
+                node.getparent().remove(node)
+
+        attribute_xpaths = [
+            ('//cac:PaymentMeans/cbc:PaymentMeansCode', ('listID',)),            # UBL-CR-661
+            ('//cac:PayeeFinancialAccount/cbc:ID', ('schemeName',)),             # UBL-DT-08
+            ('//cac:PartyTaxScheme/cbc:CompanyID', ('schemeID',)),               # UBL-CR-652
+            ('//cac:TaxCategory/cbc:ID | //cac:ClassifiedTaxCategory/cbc:ID',
+             ('schemeID', 'schemeAgencyID')),                                    # UBL-CR-678/679, UBL-DT-27
+        ]
+        for xpath, attributes in attribute_xpaths:
+            for node in xml_root.xpath(xpath, namespaces=namespaces):
+                for attribute in attributes:
+                    node.attrib.pop(attribute, None)
 
     def _ubl_add_billing_reference(self, parent_node, version='2.1'):
         reversed_entry = self.reversed_entry_id
@@ -504,7 +589,15 @@ class AccountMove(models.Model):
                 break
 
         parent_node.insert(insert_at, billing_ref)
-    
+
+    def _ubl_add_order_reference(self, parent_node, ns, version="2.1"):
+        # OrderReference/ID = sales order number (BC...), "NA" when there is
+        # none. No SalesOrderID.
+        self.ensure_one()
+        node = etree.SubElement(parent_node, ns["cac"] + "OrderReference")
+        node_id = etree.SubElement(node, ns["cbc"] + "ID")
+        node_id.text = self.invoice_origin or "NA"
+
     def _ubl_add_invoice_line_discount(
     self, xml_root, iline, base_price, base_qty, ns, version="2.1"
     ):
@@ -571,7 +664,8 @@ class AccountMove(models.Model):
     #   - customer EndpointID depends on the PF code (#BAR# note):
     #     B2BINT / B2C -> invoicing contact email (schemeID EM)
     #     otherwise (B2B) -> electronic address (schemeID 0225)
-    #   - ClassifiedTaxCategory added on each invoice line
+    #   - ClassifiedTaxCategory from all the invoice line taxes (UBL GBP:
+    #     line taxes of UNECE type VAT)
     # ------------------------------------------------------------------
 
     def _ubl_is_norm_fr(self):
@@ -661,20 +755,20 @@ class AccountMove(models.Model):
             monetary_total.append(charge_total_node)
 
     def _ubl_add_invoice_line(self, parent_node, iline, line_number, ns, version="2.1"):
-        if not self._ubl_is_norm_fr():
-            return super()._ubl_add_invoice_line(
-                parent_node, iline, line_number, ns, version=version
-            )
-
-        # Line taxes are added below from iline.tax_ids (instead of the
-        # product taxes filtered on UNECE type VAT)
+        # Line taxes are added below from iline.tax_ids (UBL EUR and UBL GBP),
+        # instead of the default taxes of the product (OCA behaviour)
         super(AccountMove, self.with_context(ubl_add_item__skip_taxes=True))._ubl_add_invoice_line(
             parent_node, iline, line_number, ns, version=version
         )
 
+        taxes = iline.tax_ids
+        if not self._ubl_is_norm_fr():
+            # UBL GBP: same taxes as the VAT breakdown (TaxTotal), i.e. UNECE type VAT only
+            taxes = taxes.filtered(lambda t: t.unece_type_id.code == 'VAT')
+
         cac = ns['cac']
         item_node = parent_node[-1].find(cac + 'Item')
-        if item_node is None or not iline.tax_ids:
+        if item_node is None or not taxes:
             return
 
         # ClassifiedTaxCategory must be placed before these Item children
@@ -690,7 +784,7 @@ class AccountMove(models.Model):
         following_nodes = [c for c in item_node if c.tag in following_tags]
         for node in following_nodes:
             item_node.remove(node)
-        for tax in iline.tax_ids:
+        for tax in taxes:
             self._ubl_add_tax_category(
                 tax, item_node, ns, node_name='ClassifiedTaxCategory', version=version
             )
