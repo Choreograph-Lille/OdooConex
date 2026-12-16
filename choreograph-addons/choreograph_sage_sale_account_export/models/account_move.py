@@ -135,7 +135,7 @@ class AccountMove(models.Model):
         return dict(self.env.cr.fetchall())
 
     def _get_amounts_by_vat_rate(self):
-        """Return [(rate, amount TTC)], one entry per VAT rate, rate as a number only (e.g. "20", "5.5").
+        """Return [(rate, amount TTC)], one entry per VAT rate, rate as a number only with two decimals (e.g. "20.00", "5.50").
 
         A line without tax counts as a 0% rate. Any rounding gap goes to the highest
         amount so that the amounts always add up to the invoice total.
@@ -148,12 +148,12 @@ class AccountMove(models.Model):
             amounts[sum(taxes.mapped('amount'))] += line.price_total
         total = abs(self.amount_total)
         if not amounts:
-            return [('0', total)]
+            return [('0.00', total)]
         gap = self.currency_id.round(total - sum(amounts.values()))
         if gap:
             amounts[max(amounts, key=lambda rate: abs(amounts[rate]))] += gap
         return [
-            ('%g' % rate, self.currency_id.round(amounts[rate]))
+            ('%.2f' % rate, self.currency_id.round(amounts[rate]))
             for rate in sorted(amounts, reverse=True)
         ]
 
@@ -175,7 +175,7 @@ class AccountMove(models.Model):
                 for rate, amount in move._get_amounts_by_vat_rate():
                     rows.append({
                         invoice_number_label: move.name,
-                        amount_ttc_label: amount,
+                        amount_ttc_label: '%.2f' % amount,
                         status_label: _("Collected"),
                         payment_date: payment_dates[move.id].strftime('%d/%m/%Y') if move.id in payment_dates else '',
                         vat_rate_label: rate,
