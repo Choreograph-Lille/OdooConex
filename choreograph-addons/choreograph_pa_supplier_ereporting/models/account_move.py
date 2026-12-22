@@ -42,7 +42,6 @@ class AccountMove(models.Model):
     is_transferred_to_ereporting = fields.Boolean(
         string="E-Reporting Transfer",
         copy=False,
-        readonly=True,
         help="Checked once the document has been sent to the PA ICD in the E-Reporting file.",
     )
 
