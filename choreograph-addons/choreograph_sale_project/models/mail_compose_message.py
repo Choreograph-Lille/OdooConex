@@ -14,7 +14,7 @@ class MailComposeMessage(models.TransientModel):
 
     def action_operation_email_process(self, res):
         order = self.env[res[1].model].browse(res[1].res_id)
-        self.env['mail.mail'].search([('message_id', '=', res[1].message_id)]).write({
+        self.env['mail.mail'].sudo().search([('message_id', '=', res[1].message_id)]).write({
             'res_id': False
         })
         order.project_ids[0].livery_project()
